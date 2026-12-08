@@ -291,9 +291,8 @@ def format_attendance_report(day: str) -> str:
 # --- Клавиатуры ---
 def main_menu(user_id: int) -> ReplyKeyboardMarkup:
     rows = [
-        [KeyboardButton(text="📅 Пары сегодня"), KeyboardButton(text="📅 Пары завтра")],
-        [KeyboardButton(text="🔔 Звонки"), KeyboardButton(text="✋ Отметиться")],
-        [KeyboardButton(text="📊 Посещаемость")],
+        [KeyboardButton(text="📅 Расписание"), KeyboardButton(text="🔔 Звонки")],
+        [KeyboardButton(text="✋ Отметиться"), KeyboardButton(text="📊 Посещаемость")],
     ]
     if is_admin(user_id):
         rows.append(
@@ -504,24 +503,16 @@ async def cmd_id(message: Message) -> None:
 
 
 @router.message(Command("raspisanie", "schedule"))
-@router.message(F.text.lower().in_({"📅 пары сегодня", "/расписание", "расписание"}))
+@router.message(
+    F.text.lower().in_({"📅 расписание", "📅 пары сегодня", "/расписание", "расписание"})
+)
 async def show_today_schedule(message: Message) -> None:
     day = local_today().isoformat()
     text = get_schedule(day)
     if text:
-        await message.answer(f"📅 Пары на сегодня ({day}):\n\n{text}")
+        await message.answer(f"📅 Расписание на сегодня ({day}):\n\n{text}")
     else:
         await message.answer(f"На сегодня ({day}) расписание ещё не выложено.")
-
-
-@router.message(F.text == "📅 Пары завтра")
-async def show_tomorrow_schedule(message: Message) -> None:
-    day = (local_today() + timedelta(days=1)).isoformat()
-    text = get_schedule(day)
-    if text:
-        await message.answer(f"📅 Пары на завтра ({day}):\n\n{text}")
-    else:
-        await message.answer(f"На завтра ({day}) расписание ещё не выложено.")
 
 
 @router.message(Command("zvonki", "bells"))
