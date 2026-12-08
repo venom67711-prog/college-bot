@@ -18,7 +18,7 @@ from aiogram.types import (
     ReplyKeyboardMarkup,
 )
 
-# --- Настройки (задаются через переменные окружения на BotHost) ---
+# --- Настройки ---
 BOT_TOKEN = os.getenv("BOT_TOKEN", "PASTE_YOUR_BOT_TOKEN_HERE")
 ADMIN_IDS = {
     int(x.strip())
@@ -147,13 +147,41 @@ def set_schedule(day: str, text: str) -> None:
         conn.commit()
 
 
-def ensure_roster_by_tg(user_id: int, full_name: str) -> int:
+def get_roster_by_tg(user_id: int) -> Optional[tuple[int, str]]:
     with sqlite3.connect(DB_PATH) as conn:
         row = conn.execute(
-            "SELECT id FROM roster WHERE tg_user_id = ?", (user_id,)
+            "SELECT id, full_name FROM roster WHERE tg_user_id = ?", (user_id,)
         ).fetchone()
-        if row:
-            return row[0]
+    return (row[0], row[1]) if row else None
+
+
+def get_unclaimed_roster() -> list[tuple[int, str]]:
+    with sqlite3.connect(DB_PATH) as conn:
+        return conn.execute(
+            "SELECT id, full_name FROM roster WHERE tg_user_id IS NULL ORDER BY full_name"
+        ).fetchall()
+
+
+def claim_roster_entry(roster_id: int, user_id: int) -> Optional[str]:
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "UPDATE roster SET tg_user_id = NULL WHERE tg_user_id = ?", (user_id,)
+        )
+        conn.execute(
+            "UPDATE roster SET tg_user_id = ? WHERE id = ?", (user_id, roster_id)
+        )
+        row = conn.execute(
+            "SELECT full_name FROM roster WHERE id = ?", (roster_id,)
+        ).fetchone()
+        conn.commit()
+    return row[0] if row else None
+
+
+def ensure_roster_by_tg(user_id: int, full_name: str) -> int:
+    existing = get_roster_by_tg(user_id)
+    if existing:
+        return existing[0]
+    with sqlite3.connect(DB_PATH) as conn:
         row_name = conn.execute(
             "SELECT id FROM roster WHERE full_name = ?", (full_name,)
         ).fetchone()
@@ -172,7 +200,7 @@ def ensure_roster_by_tg(user_id: int, full_name: str) -> int:
         return int(cur.lastrowid)
 
 
-def replace_roster(names: list[str]) -> int:
+def add_roster_names(names: list[str]) -> int:
     clean = [n.strip() for n in names if n.strip()]
     with sqlite3.connect(DB_PATH) as conn:
         for name in clean:
@@ -182,6 +210,20 @@ def replace_roster(names: list[str]) -> int:
             )
         conn.commit()
     return len(clean)
+
+
+def clear_roster() -> None:
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("DELETE FROM attendance")
+        conn.execute("DELETE FROM roster")
+        conn.commit()
+
+
+def delete_roster_entry(roster_id: int) -> None:
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("DELETE FROM attendance WHERE roster_id = ?", (roster_id,))
+        conn.execute("DELETE FROM roster WHERE id = ?", (roster_id,))
+        conn.commit()
 
 
 def get_roster() -> list[tuple[int, str, Optional[int]]]:
@@ -318,6 +360,41 @@ def absent_reason_kb(day: str, uid: int) -> InlineKeyboardMarkup:
     )
 
 
+def claim_name_kb() -> Optional[InlineKeyboardMarkup]:
+    unclaimed = get_unclaimed_roster()
+    if not unclaimed:
+        return None
+    buttons = [
+        [InlineKeyboardButton(text=name, callback_data=f"claim:{rid}")]
+        for rid, name in unclaimed[:30]
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def roster_manage_kb() -> InlineKeyboardMarkup:
+    roster = get_roster()
+    buttons = [
+        [
+            InlineKeyboardButton(
+                text="➕ Добавить фамилии", callback_data="roster:add"
+            ),
+            InlineKeyboardButton(
+                text="🗑 Очистить весь список", callback_data="roster:clear"
+            ),
+        ]
+    ]
+    for rid, name, tg_id in roster:
+        tag = "✅" if tg_id else "⏳"
+        buttons.append(
+            [
+                InlineKeyboardButton(
+                    text=f"❌ Удалить: {tag} {name}", callback_data=f"roster:del:{rid}"
+                )
+            ]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
 def choose_day_inline_kb() -> InlineKeyboardMarkup:
     today = local_today().isoformat()
     tomorrow = (local_today() + timedelta(days=1)).isoformat()
@@ -369,11 +446,25 @@ class AdminStates(StatesGroup):
     waiting_autopost_time = State()
 
 
+# --- Общие команды ---
 @router.message(CommandStart())
 async def cmd_start(message: Message) -> None:
-    if message.from_user:
-        ensure_roster_by_tg(message.from_user.id, message.from_user.full_name)
     is_private = message.chat.type == "private"
+    uid = message.from_user.id if message.from_user else 0
+    kb = main_menu(uid) if is_private else None
+
+    if is_private and message.from_user and not is_admin(uid):
+        linked = get_roster_by_tg(uid)
+        if not linked:
+            claim_kb = claim_name_kb()
+            if claim_kb:
+                await message.answer(
+                    "Привет! Выбери свою фамилию из списка группы, чтобы я тебя запомнил:",
+                    reply_markup=claim_kb,
+                )
+                return
+            ensure_roster_by_tg(uid, message.from_user.full_name)
+
     await message.answer(
         "Привет! Я бот колледжа.\n"
         "Команды:\n"
@@ -381,10 +472,26 @@ async def cmd_start(message: Message) -> None:
         "• /zvonki (или /звонки) — расписание звонков\n"
         "• /pereklichka (или /перекличка) — отметиться, будешь ли сегодня\n"
         "• /kto (или /кто) — кто будет, а кого нет и почему",
-        reply_markup=main_menu(message.from_user.id if message.from_user else 0)
-        if is_private
-        else None,
+        reply_markup=kb,
     )
+
+
+@router.callback_query(F.data.startswith("claim:"))
+async def on_claim_name(callback: CallbackQuery) -> None:
+    if not callback.from_user or not callback.data:
+        return
+    rid = int(callback.data.split(":", 1)[1])
+    name = claim_roster_entry(rid, callback.from_user.id)
+    await callback.answer(f"Выбрано: {name}")
+    if callback.message:
+        try:
+            await callback.message.edit_text(f"✅ Отлично, я запомнил тебя как: {name}")
+        except Exception:
+            pass
+        await callback.message.answer(
+            "Теперь пользуйся меню снизу:",
+            reply_markup=main_menu(callback.from_user.id),
+        )
 
 
 @router.message(Command("id"))
@@ -445,15 +552,27 @@ async def on_attendance_click(callback: CallbackQuery) -> None:
     if not callback.from_user or not callback.data:
         return
     _, day, status = callback.data.split(":", 2)
-    rid = ensure_roster_by_tg(callback.from_user.id, callback.from_user.full_name)
+    uid = callback.from_user.id
+    linked = get_roster_by_tg(uid)
+    if linked:
+        rid = linked[0]
+    else:
+        unclaimed = get_unclaimed_roster()
+        if unclaimed and callback.message and callback.message.chat.type == "private":
+            await callback.answer("Сначала выбери свою фамилию из списка!", show_alert=True)
+            await callback.message.answer(
+                "Выбери свою фамилию из списка группы:", reply_markup=claim_name_kb()
+            )
+            return
+        rid = ensure_roster_by_tg(uid, callback.from_user.full_name)
 
     if status == "absent":
         set_attendance(day=day, roster_id=rid, status="absent", reason="причина не указана")
-        await callback.answer("Укажи, пожалуйста, причину отсутствия", show_alert=False)
+        await callback.answer("Укажи причину отсутствия", show_alert=False)
         if callback.message:
             await callback.message.answer(
                 f"{callback.from_user.first_name}, почему тебя сегодня не будет?",
-                reply_markup=absent_reason_kb(day, callback.from_user.id),
+                reply_markup=absent_reason_kb(day, uid),
             )
     else:
         set_attendance(day=day, roster_id=rid, status=status, reason="")
@@ -463,7 +582,7 @@ async def on_attendance_click(callback: CallbackQuery) -> None:
         }
         await callback.answer(labels.get(status, "Отмечено"), show_alert=False)
 
-    if callback.message:
+    if callback.message and callback.message.chat.type != "private":
         try:
             await callback.message.edit_text(
                 f"📣 Перекличка на {day}\n\n{format_attendance_report(day)}",
@@ -487,7 +606,7 @@ async def on_reason_button(callback: CallbackQuery) -> None:
     if callback.message:
         try:
             await callback.message.edit_text(
-                f"❌ {callback.from_user.full_name} — не будет ({reason})"
+                f"❌ Отмечено: не будешь ({reason})"
             )
         except Exception:
             pass
@@ -520,9 +639,10 @@ async def save_custom_reason(message: Message, state: FSMContext) -> None:
     rid = ensure_roster_by_tg(message.from_user.id, message.from_user.full_name)
     set_attendance(day=day, roster_id=rid, status="absent", reason=reason)
     await state.clear()
-    await message.answer(f"✅ Записал: {message.from_user.full_name} — не будет ({reason})")
+    await message.answer(f"✅ Записал: не будешь ({reason})")
 
 
+# --- Админ-функции ---
 @router.message(F.text.in_({"✏️ Выложить / изменить пары", "✏️ Выложить пары"}))
 async def admin_start_schedule(message: Message, state: FSMContext) -> None:
     if not message.from_user or not is_admin(message.from_user.id):
@@ -600,17 +720,61 @@ async def admin_save_bells(message: Message, state: FSMContext) -> None:
 
 
 @router.message(F.text == "👥 Список группы")
-async def admin_start_roster(message: Message, state: FSMContext) -> None:
+async def admin_start_roster(message: Message) -> None:
     if not message.from_user or not is_admin(message.from_user.id):
         await message.answer("Эта кнопка доступна только старосте/админам.")
         return
-    await state.set_state(AdminStates.waiting_roster_text)
-    current = get_roster()
-    cur_text = "\n".join(f"• {name}" for _, name, _ in current) if current else "пока пуст"
-    await message.answer(
-        f"Текущий список группы:\n{cur_text}\n\n"
-        "Отправь фамилии и имена студентов (каждый с новой строки), чтобы добавить их в список:"
+    roster = get_roster()
+    info = (
+        f"👥 В списке сейчас {len(roster)} чел. "
+        "(✅ — привязал Telegram, ⏳ — ещё не заходил в бота):"
     )
+    await message.answer(info, reply_markup=roster_manage_kb())
+
+
+@router.callback_query(F.data == "roster:add")
+async def admin_roster_add_prompt(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.set_state(AdminStates.waiting_roster_text)
+    await callback.answer()
+    if callback.message:
+        await callback.message.answer(
+            "Отправь фамилии и имена студентов (каждый с новой строки):"
+        )
+
+
+@router.callback_query(F.data == "roster:clear")
+async def admin_roster_clear(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    clear_roster()
+    await callback.answer("Список полностью очищен!")
+    if callback.message:
+        try:
+            await callback.message.edit_text(
+                "👥 Список группы очищен. Нажми «➕ Добавить фамилии», чтобы загрузить заново.",
+                reply_markup=roster_manage_kb(),
+            )
+        except Exception:
+            pass
+
+
+@router.callback_query(F.data.startswith("roster:del:"))
+async def admin_roster_delete_one(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_admin(callback.from_user.id) or not callback.data:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    rid = int(callback.data.split(":", 2)[2])
+    delete_roster_entry(rid)
+    await callback.answer("Удалено")
+    if callback.message:
+        try:
+            await callback.message.edit_reply_markup(reply_markup=roster_manage_kb())
+        except Exception:
+            pass
 
 
 @router.message(AdminStates.waiting_roster_text)
@@ -618,9 +782,11 @@ async def admin_save_roster(message: Message, state: FSMContext) -> None:
     if not message.text:
         await message.answer("Отправь список текстом, по одному человеку на строке.")
         return
-    added = replace_roster(message.text.splitlines())
+    added = add_roster_names(message.text.splitlines())
     await state.clear()
-    await message.answer(f"✅ Список обновлён (обработано строк: {added}).")
+    await message.answer(
+        f"✅ Добавлено строк: {added}.", reply_markup=roster_manage_kb()
+    )
 
 
 @router.message(F.text == "📝 Отметить группу")
@@ -663,20 +829,58 @@ async def admin_toggle_student(callback: CallbackQuery) -> None:
             pass
 
 
+async def broadcast_rollcall(bot: Bot, day: str, include_schedule: bool = False) -> tuple[int, int]:
+    """Рассылает перекличку в личку всем, кто нажал /start, и в GROUP_CHAT_ID (если задан)."""
+    sched = get_schedule(day) if include_schedule else None
+    if include_schedule:
+        text = (
+            f"☀️ Доброе утро! Пары на сегодня ({day}):\n\n{sched}\n\n"
+            "Придёшь сегодня в колледж?"
+            if sched
+            else f"☀️ Доброе утро! Расписание на {day} пока не выложено.\n\nПридёшь сегодня в колледж?"
+        )
+    else:
+        text = f"📣 Перекличка на {day}! Придёшь сегодня в колледж?"
+
+    sent_dm = 0
+    failed_dm = 0
+    for _, _, tg_id in get_roster():
+        if tg_id:
+            try:
+                await bot.send_message(
+                    chat_id=tg_id,
+                    text=text,
+                    reply_markup=attendance_inline_kb(day),
+                )
+                sent_dm += 1
+            except Exception:
+                failed_dm += 1
+
+    if GROUP_CHAT_ID:
+        try:
+            await bot.send_message(
+                chat_id=int(GROUP_CHAT_ID),
+                text=text,
+                reply_markup=attendance_inline_kb(day),
+            )
+        except Exception:
+            pass
+
+    return sent_dm, failed_dm
+
+
 @router.message(F.text == "📣 Перекличка")
 async def admin_launch_rollcall(message: Message, bot: Bot) -> None:
     if not message.from_user or not is_admin(message.from_user.id):
         await message.answer("Эта кнопка доступна только старосте/админам.")
         return
     day = local_today().isoformat()
-    target_chat = int(GROUP_CHAT_ID) if GROUP_CHAT_ID else message.chat.id
-    await bot.send_message(
-        chat_id=target_chat,
-        text=f"📣 Перекличка на {day}! Отметьтесь, кто сегодня будет в колледже:",
-        reply_markup=attendance_inline_kb(day),
+    sent_dm, failed_dm = await broadcast_rollcall(bot, day, include_schedule=False)
+    await message.answer(
+        f"✅ Перекличка разослана в личку: {sent_dm} чел."
+        + (f" (не доставлено: {failed_dm})" if failed_dm else "")
+        + ("\nЕсли кто-то не получил — он ещё не нажал /start в боте." if sent_dm == 0 else "")
     )
-    if GROUP_CHAT_ID and target_chat != message.chat.id:
-        await message.answer("✅ Перекличка отправлена в чат группы.")
 
 
 @router.message(F.text == "⏰ Авторассылка")
@@ -687,15 +891,23 @@ async def admin_autopost_menu(message: Message, state: FSMContext) -> None:
     cur_time = get_setting("autopost_time", "07:30")
     await state.set_state(AdminStates.waiting_autopost_time)
     await message.answer(
-        f"Сейчас утренняя авторассылка стоит на: `{cur_time}` (часовой пояс UTC+{TZ_OFFSET}).\n"
-        "Отправь новое время в формате `ЧЧ:ММ` (например `07:45`) или слово `выкл`, чтобы отключить.",
+        f"Сейчас утренняя авторассылка стоит на: `{cur_time or 'выкл'}` (UTC+{TZ_OFFSET}).\n"
+        "В это время бот сам отправит расписание и опрос всем в личку (и в группу, если подключена).\n\n"
+        "Отправь новое время в формате `ЧЧ:ММ` (например `07:45`), `сейчас` (чтобы разослать прямо сейчас) или `выкл`:",
         parse_mode="Markdown",
     )
 
 
 @router.message(AdminStates.waiting_autopost_time)
-async def admin_save_autopost_time(message: Message, state: FSMContext) -> None:
+async def admin_save_autopost_time(message: Message, state: FSMContext, bot: Bot) -> None:
     txt = (message.text or "").strip().lower()
+    if txt in {"сейчас", "now"}:
+        await state.clear()
+        sent_dm, _ = await broadcast_rollcall(
+            bot, local_today().isoformat(), include_schedule=True
+        )
+        await message.answer(f"✅ Разослано прямо сейчас в личку: {sent_dm} чел.")
+        return
     if txt in {"выкл", "off", "нет"}:
         set_setting("autopost_time", "")
         await state.clear()
@@ -704,7 +916,7 @@ async def admin_save_autopost_time(message: Message, state: FSMContext) -> None:
     try:
         datetime.strptime(txt, "%H:%M")
     except ValueError:
-        await message.answer("Неверный формат. Напиши время как `07:30` или `выкл`.")
+        await message.answer("Неверный формат. Напиши время как `07:30`, `сейчас` или `выкл`.")
         return
     set_setting("autopost_time", txt)
     await state.clear()
@@ -723,30 +935,7 @@ async def autopost_worker(bot: Bot) -> None:
                     and get_setting("last_autopost_day", "") != today_str
                 ):
                     set_setting("last_autopost_day", today_str)
-                    sched = get_schedule(today_str)
-                    text = (
-                        f"☀️ Доброе утро! Пары на сегодня ({today_str}):\n\n{sched}\n\n"
-                        "Отметьтесь, кто сегодня будет:"
-                        if sched
-                        else f"☀️ Доброе утро! Расписание на {today_str} пока не выложено.\n\nОтметьтесь, кто сегодня будет:"
-                    )
-                    if GROUP_CHAT_ID:
-                        await bot.send_message(
-                            chat_id=int(GROUP_CHAT_ID),
-                            text=text,
-                            reply_markup=attendance_inline_kb(today_str),
-                        )
-                    else:
-                        for _, _, tg_id in get_roster():
-                            if tg_id:
-                                try:
-                                    await bot.send_message(
-                                        chat_id=tg_id,
-                                        text=text,
-                                        reply_markup=attendance_inline_kb(today_str),
-                                    )
-                                except Exception:
-                                    pass
+                    await broadcast_rollcall(bot, today_str, include_schedule=True)
         except Exception as e:
             logging.warning("Autopost error: %s", e)
         await asyncio.sleep(30)
