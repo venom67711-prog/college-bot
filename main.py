@@ -16,6 +16,7 @@ from aiogram.types import (
     KeyboardButton,
     Message,
     ReplyKeyboardMarkup,
+    User,
 )
 
 # --- Настройки ---
@@ -75,7 +76,10 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS roster (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 full_name TEXT UNIQUE NOT NULL,
-                tg_user_id INTEGER UNIQUE
+                tg_user_id INTEGER UNIQUE,
+                tg_username TEXT DEFAULT '',
+                tg_display_name TEXT DEFAULT '',
+                joined_at TEXT DEFAULT ''
             )
             """
         )
@@ -91,9 +95,17 @@ def init_db() -> None:
             )
             """
         )
-        cols = [r[1] for r in conn.execute("PRAGMA table_info(attendance)").fetchall()]
-        if "reason" not in cols:
+        att_cols = [r[1] for r in conn.execute("PRAGMA table_info(attendance)").fetchall()]
+        if "reason" not in att_cols:
             conn.execute("ALTER TABLE attendance ADD COLUMN reason TEXT DEFAULT ''")
+
+        roster_cols = [r[1] for r in conn.execute("PRAGMA table_info(roster)").fetchall()]
+        if "tg_username" not in roster_cols:
+            conn.execute("ALTER TABLE roster ADD COLUMN tg_username TEXT DEFAULT ''")
+        if "tg_display_name" not in roster_cols:
+            conn.execute("ALTER TABLE roster ADD COLUMN tg_display_name TEXT DEFAULT ''")
+        if "joined_at" not in roster_cols:
+            conn.execute("ALTER TABLE roster ADD COLUMN joined_at TEXT DEFAULT ''")
 
         conn.execute(
             "INSERT OR IGNORE INTO settings (key, value) VALUES ('bells', ?)",
@@ -162,13 +174,26 @@ def get_unclaimed_roster() -> list[tuple[int, str]]:
         ).fetchall()
 
 
-def claim_roster_entry(roster_id: int, user_id: int) -> Optional[str]:
+def claim_roster_entry(roster_id: int, tg_user: User) -> Optional[str]:
+    now = local_now().strftime("%d.%m %H:%M")
+    uname = f"@{tg_user.username}" if tg_user.username else "без @username"
+    dname = tg_user.full_name or "без имени"
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute(
-            "UPDATE roster SET tg_user_id = NULL WHERE tg_user_id = ?", (user_id,)
+            """
+            UPDATE roster
+            SET tg_user_id = NULL, tg_username = '', tg_display_name = '', joined_at = ''
+            WHERE tg_user_id = ?
+            """,
+            (tg_user.id,),
         )
         conn.execute(
-            "UPDATE roster SET tg_user_id = ? WHERE id = ?", (user_id, roster_id)
+            """
+            UPDATE roster
+            SET tg_user_id = ?, tg_username = ?, tg_display_name = ?, joined_at = ?
+            WHERE id = ?
+            """,
+            (tg_user.id, uname, dname, now, roster_id),
         )
         row = conn.execute(
             "SELECT full_name FROM roster WHERE id = ?", (roster_id,)
@@ -177,24 +202,50 @@ def claim_roster_entry(roster_id: int, user_id: int) -> Optional[str]:
     return row[0] if row else None
 
 
-def ensure_roster_by_tg(user_id: int, full_name: str) -> int:
-    existing = get_roster_by_tg(user_id)
+def update_tg_meta(tg_user: User) -> None:
+    uname = f"@{tg_user.username}" if tg_user.username else "без @username"
+    dname = tg_user.full_name or "без имени"
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            UPDATE roster
+            SET tg_username = ?, tg_display_name = ?
+            WHERE tg_user_id = ?
+            """,
+            (uname, dname, tg_user.id),
+        )
+        conn.commit()
+
+
+def ensure_roster_by_tg(tg_user: User) -> int:
+    existing = get_roster_by_tg(tg_user.id)
     if existing:
+        update_tg_meta(tg_user)
         return existing[0]
+    now = local_now().strftime("%d.%m %H:%M")
+    uname = f"@{tg_user.username}" if tg_user.username else "без @username"
+    dname = tg_user.full_name or "без имени"
     with sqlite3.connect(DB_PATH) as conn:
         row_name = conn.execute(
-            "SELECT id FROM roster WHERE full_name = ?", (full_name,)
+            "SELECT id FROM roster WHERE full_name = ?", (dname,)
         ).fetchone()
         if row_name:
             conn.execute(
-                "UPDATE roster SET tg_user_id = ? WHERE id = ?",
-                (user_id, row_name[0]),
+                """
+                UPDATE roster
+                SET tg_user_id = ?, tg_username = ?, tg_display_name = ?, joined_at = ?
+                WHERE id = ?
+                """,
+                (tg_user.id, uname, dname, now, row_name[0]),
             )
             conn.commit()
             return row_name[0]
         cur = conn.execute(
-            "INSERT INTO roster (full_name, tg_user_id) VALUES (?, ?)",
-            (full_name, user_id),
+            """
+            INSERT INTO roster (full_name, tg_user_id, tg_username, tg_display_name, joined_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (dname, tg_user.id, uname, dname, now),
         )
         conn.commit()
         return int(cur.lastrowid)
@@ -230,6 +281,20 @@ def get_roster() -> list[tuple[int, str, Optional[int]]]:
     with sqlite3.connect(DB_PATH) as conn:
         return conn.execute(
             "SELECT id, full_name, tg_user_id FROM roster ORDER BY full_name"
+        ).fetchall()
+
+
+def get_roster_detailed() -> list[tuple[str, Optional[int], str, str, str]]:
+    with sqlite3.connect(DB_PATH) as conn:
+        return conn.execute(
+            """
+            SELECT full_name, tg_user_id,
+                   COALESCE(tg_username, ''),
+                   COALESCE(tg_display_name, ''),
+                   COALESCE(joined_at, '')
+            FROM roster
+            ORDER BY (tg_user_id IS NULL), full_name
+            """
         ).fetchall()
 
 
@@ -288,6 +353,14 @@ def format_attendance_report(day: str) -> str:
     return "\n".join(lines)
 
 
+async def notify_admins(bot: Bot, text: str) -> None:
+    for aid in ADMIN_IDS:
+        try:
+            await bot.send_message(chat_id=aid, text=text)
+        except Exception:
+            pass
+
+
 # --- Клавиатуры ---
 def main_menu(user_id: int) -> ReplyKeyboardMarkup:
     rows = [
@@ -304,15 +377,16 @@ def main_menu(user_id: int) -> ReplyKeyboardMarkup:
         rows.append(
             [
                 KeyboardButton(text="👥 Список группы"),
-                KeyboardButton(text="📝 Отметить группу"),
+                KeyboardButton(text="👀 Кто в боте"),
             ]
         )
         rows.append(
             [
+                KeyboardButton(text="📝 Отметить группу"),
                 KeyboardButton(text="📣 Перекличка"),
-                KeyboardButton(text="⏰ Авторассылка"),
             ]
         )
+        rows.append([KeyboardButton(text="⏰ Авторассылка")])
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
 
@@ -447,14 +521,16 @@ class AdminStates(StatesGroup):
 
 # --- Общие команды ---
 @router.message(CommandStart())
-async def cmd_start(message: Message) -> None:
+async def cmd_start(message: Message, bot: Bot) -> None:
     is_private = message.chat.type == "private"
     uid = message.from_user.id if message.from_user else 0
     kb = main_menu(uid) if is_private else None
 
     if is_private and message.from_user and not is_admin(uid):
         linked = get_roster_by_tg(uid)
-        if not linked:
+        if linked:
+            update_tg_meta(message.from_user)
+        else:
             claim_kb = claim_name_kb()
             if claim_kb:
                 await message.answer(
@@ -462,7 +538,14 @@ async def cmd_start(message: Message) -> None:
                     reply_markup=claim_kb,
                 )
                 return
-            ensure_roster_by_tg(uid, message.from_user.full_name)
+            ensure_roster_by_tg(message.from_user)
+            uname = f"@{message.from_user.username}" if message.from_user.username else "без @username"
+            await notify_admins(
+                bot,
+                f"🔔 В бота зашёл новый пользователь:\n"
+                f"• Имя: {message.from_user.full_name}\n"
+                f"• Аккаунт: {uname} (ID: {uid})",
+            )
 
     await message.answer(
         "Привет! Я бот колледжа.\n"
@@ -476,12 +559,22 @@ async def cmd_start(message: Message) -> None:
 
 
 @router.callback_query(F.data.startswith("claim:"))
-async def on_claim_name(callback: CallbackQuery) -> None:
+async def on_claim_name(callback: CallbackQuery, bot: Bot) -> None:
     if not callback.from_user or not callback.data:
         return
     rid = int(callback.data.split(":", 1)[1])
-    name = claim_roster_entry(rid, callback.from_user.id)
+    name = claim_roster_entry(rid, callback.from_user)
     await callback.answer(f"Выбрано: {name}")
+
+    uname = f"@{callback.from_user.username}" if callback.from_user.username else "без @username"
+    await notify_admins(
+        bot,
+        f"🔔 Студент зашёл в бота:\n"
+        f"• Выбрал в списке: {name}\n"
+        f"• Имя в ТГ: {callback.from_user.full_name}\n"
+        f"• Аккаунт: {uname} (ID: {callback.from_user.id})",
+    )
+
     if callback.message:
         try:
             await callback.message.edit_text(f"✅ Отлично, я запомнил тебя как: {name}")
@@ -546,6 +639,7 @@ async def on_attendance_click(callback: CallbackQuery) -> None:
     uid = callback.from_user.id
     linked = get_roster_by_tg(uid)
     if linked:
+        update_tg_meta(callback.from_user)
         rid = linked[0]
     else:
         unclaimed = get_unclaimed_roster()
@@ -555,7 +649,7 @@ async def on_attendance_click(callback: CallbackQuery) -> None:
                 "Выбери свою фамилию из списка группы:", reply_markup=claim_name_kb()
             )
             return
-        rid = ensure_roster_by_tg(uid, callback.from_user.full_name)
+        rid = ensure_roster_by_tg(callback.from_user)
 
     if status == "absent":
         set_attendance(day=day, roster_id=rid, status="absent", reason="причина не указана")
@@ -591,7 +685,8 @@ async def on_reason_button(callback: CallbackQuery) -> None:
     if callback.from_user.id != int(uid_str) and not is_admin(callback.from_user.id):
         await callback.answer("Это вопрос для другого студента", show_alert=True)
         return
-    rid = ensure_roster_by_tg(int(uid_str), callback.from_user.full_name)
+    linked = get_roster_by_tg(int(uid_str))
+    rid = linked[0] if linked else ensure_roster_by_tg(callback.from_user)
     set_attendance(day=day, roster_id=rid, status="absent", reason=reason)
     await callback.answer(f"Причина сохранена: {reason}")
     if callback.message:
@@ -627,13 +722,48 @@ async def save_custom_reason(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     day = data.get("absent_day", local_today().isoformat())
     reason = message.text.strip()[:120]
-    rid = ensure_roster_by_tg(message.from_user.id, message.from_user.full_name)
+    rid = ensure_roster_by_tg(message.from_user)
     set_attendance(day=day, roster_id=rid, status="absent", reason=reason)
     await state.clear()
     await message.answer(f"✅ Записал: не будешь ({reason})")
 
 
 # --- Админ-функции ---
+@router.message(F.text == "👀 Кто в боте")
+async def admin_who_in_bot(message: Message) -> None:
+    if not message.from_user or not is_admin(message.from_user.id):
+        await message.answer("Эта кнопка доступна только старосте/админам.")
+        return
+    rows = get_roster_detailed()
+    if not rows:
+        await message.answer("Пока никого нет в списке и в боте.")
+        return
+
+    joined_lines = []
+    waiting_lines = []
+    for full_name, tg_id, uname, dname, joined_at in rows:
+        if tg_id:
+            when = f", {joined_at}" if joined_at else ""
+            joined_lines.append(
+                f"✅ {full_name}\n"
+                f"   Имя в ТГ: {dname or '—'} | {uname or 'без @username'} | ID: `{tg_id}`{when}"
+            )
+        else:
+            waiting_lines.append(f"⏳ {full_name}")
+
+    parts = [f"👀 Зашли в бота ({len(joined_lines)} чел.):"]
+    if joined_lines:
+        parts.extend(joined_lines)
+    else:
+        parts.append("Пока никто не зашёл.")
+
+    if waiting_lines:
+        parts.append(f"\n⏳ Ещё не зашли ({len(waiting_lines)} чел.):")
+        parts.extend(waiting_lines)
+
+    await message.answer("\n".join(parts), parse_mode="Markdown")
+
+
 @router.message(F.text.in_({"✏️ Выложить / изменить пары", "✏️ Выложить пары"}))
 async def admin_start_schedule(message: Message, state: FSMContext) -> None:
     if not message.from_user or not is_admin(message.from_user.id):
