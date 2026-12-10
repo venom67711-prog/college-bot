@@ -1,10 +1,13 @@
 import asyncio
+import html
 import logging
 import os
+import secrets
 import sqlite3
 from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
+from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
@@ -29,6 +32,8 @@ ADMIN_IDS = {
 GROUP_CHAT_ID = os.getenv("GROUP_CHAT_ID", "")
 TZ_OFFSET = int(os.getenv("TZ_OFFSET", "3"))
 DB_PATH = os.getenv("DB_PATH", "college_bot.db")
+WEB_PORT = int(os.getenv("PORT", "8080"))
+PUBLIC_URL = os.getenv("PUBLIC_URL", "").rstrip("/")
 
 DEFAULT_BELLS = (
     "🔔 Расписание звонков:\n"
@@ -95,6 +100,16 @@ def init_db() -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS curators (
+                user_id INTEGER PRIMARY KEY,
+                full_name TEXT DEFAULT '',
+                added_at TEXT NOT NULL
+            )
+            """
+        )
+
         att_cols = [r[1] for r in conn.execute("PRAGMA table_info(attendance)").fetchall()]
         if "reason" not in att_cols:
             conn.execute("ALTER TABLE attendance ADD COLUMN reason TEXT DEFAULT ''")
@@ -117,11 +132,49 @@ def init_db() -> None:
         conn.execute(
             "INSERT OR IGNORE INTO settings (key, value) VALUES ('last_autopost_day', '')"
         )
+        default_key = os.getenv("REPORT_KEY") or secrets.token_urlsafe(8)
+        conn.execute(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES ('report_key', ?)",
+            (default_key,),
+        )
         conn.commit()
 
 
-def is_admin(user_id: int) -> bool:
+def is_super_admin(user_id: int) -> bool:
     return user_id in ADMIN_IDS
+
+
+def is_curator(user_id: int) -> bool:
+    if user_id in ADMIN_IDS:
+        return True
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT 1 FROM curators WHERE user_id = ?", (user_id,)
+        ).fetchone()
+    return row is not None
+
+
+def add_curator(user_id: int, full_name: str) -> None:
+    now = local_now().strftime("%d.%m %H:%M")
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO curators (user_id, full_name, added_at) VALUES (?, ?, ?)",
+            (user_id, full_name, now),
+        )
+        conn.commit()
+
+
+def list_curators() -> list[tuple[int, str, str]]:
+    with sqlite3.connect(DB_PATH) as conn:
+        return conn.execute(
+            "SELECT user_id, full_name, added_at FROM curators ORDER BY added_at"
+        ).fetchall()
+
+
+def remove_curator(user_id: int) -> None:
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("DELETE FROM curators WHERE user_id = ?", (user_id,))
+        conn.commit()
 
 
 def get_setting(key: str, default: str = "") -> str:
@@ -320,11 +373,10 @@ def get_day_marks(day: str) -> dict[int, tuple[str, str]]:
     return {rid: (status, reason) for rid, status, reason in rows}
 
 
-def format_attendance_report(day: str) -> str:
+def get_attendance_buckets(day: str) -> tuple[list[str], list[str], list[str], list[str]]:
     roster = get_roster()
     marks = get_day_marks(day)
     present, late, absent, unmarked = [], [], [], []
-
     for rid, name, _ in roster:
         st, reason = marks.get(rid, (None, ""))
         if st == "present":
@@ -332,10 +384,14 @@ def format_attendance_report(day: str) -> str:
         elif st == "late":
             late.append(name)
         elif st == "absent":
-            absent.append(f"{name} ({reason})" if reason else name)
+            absent.append(f"{name} — {reason}" if reason else name)
         else:
             unmarked.append(name)
+    return present, late, absent, unmarked
 
+
+def format_attendance_report(day: str) -> str:
+    present, late, absent, unmarked = get_attendance_buckets(day)
     lines = [f"📊 Посещаемость на {day}:"]
     lines.append(f"\n✅ Будут ({len(present)}):")
     lines.extend(f"  • {n}" for n in present) if present else lines.append("  —")
@@ -354,11 +410,103 @@ def format_attendance_report(day: str) -> str:
 
 
 async def notify_admins(bot: Bot, text: str) -> None:
-    for aid in ADMIN_IDS:
+    targets = set(ADMIN_IDS) | {uid for uid, _, _ in list_curators()}
+    for aid in targets:
         try:
             await bot.send_message(chat_id=aid, text=text)
         except Exception:
             pass
+
+
+# --- Веб-страница отчёта для куратора ---
+def render_report_html(day: str) -> str:
+    present, late, absent, unmarked = get_attendance_buckets(day)
+    sched = get_schedule(day)
+    updated = local_now().strftime("%H:%M:%S")
+
+    def ul(items: list[str], empty_text: str = "Пока никого") -> str:
+        if not items:
+            return f"<div class='empty'>{html.escape(empty_text)}</div>"
+        lis = "".join(f"<li>{html.escape(i)}</li>" for i in items)
+        return f"<ul>{lis}</ul>"
+
+    sched_block = (
+        f"<div class='card'><h3>📅 Пары на сегодня</h3><pre>{html.escape(sched)}</pre></div>"
+        if sched
+        else ""
+    )
+
+    return f"""<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="30">
+<title>Посещаемость {html.escape(day)}</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+         background: #f3f5f9; color: #1a1d21; margin: 0; padding: 16px; }}
+  .wrap {{ max-width: 600px; margin: 0 auto; }}
+  .top {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }}
+  h1 {{ font-size: 20px; margin: 0; }}
+  .meta {{ font-size: 13px; color: #667085; margin-bottom: 14px; }}
+  .btn {{ background: #2563eb; color: #fff; border: 0; padding: 8px 14px;
+          border-radius: 10px; font-size: 14px; text-decoration: none; }}
+  .stats {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 14px; }}
+  .stat {{ background: #fff; border-radius: 12px; padding: 10px 6px; text-align: center;
+           box-shadow: 0 1px 3px rgba(0,0,0,.06); }}
+  .stat b {{ display: block; font-size: 20px; }}
+  .stat span {{ font-size: 12px; color: #667085; }}
+  .card {{ background: #fff; border-radius: 14px; padding: 14px 16px; margin-bottom: 12px;
+           box-shadow: 0 1px 3px rgba(0,0,0,.06); }}
+  .card h3 {{ margin: 0 0 8px; font-size: 16px; }}
+  ul {{ margin: 0; padding-left: 18px; }}
+  li {{ margin: 4px 0; font-size: 15px; }}
+  pre {{ margin: 0; white-space: pre-wrap; font-family: inherit; font-size: 14px; line-height: 1.45; }}
+  .empty {{ color: #98a2b3; font-size: 14px; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <h1>📊 Посещаемость: {html.escape(day)}</h1>
+    <a class="btn" href="javascript:location.reload()">Обновить</a>
+  </div>
+  <div class="meta">Обновлено в {updated} (автообновление каждые 30 сек)</div>
+  <div class="stats">
+    <div class="stat"><b>{len(present)}</b><span>✅ Будут</span></div>
+    <div class="stat"><b>{len(late)}</b><span>⏰ Опоздают</span></div>
+    <div class="stat"><b>{len(absent)}</b><span>❌ Нет</span></div>
+    <div class="stat"><b>{len(unmarked)}</b><span>❔ Ждём</span></div>
+  </div>
+  <div class="card"><h3>❌ Не будут ({len(absent)})</h3>{ul(absent)}</div>
+  <div class="card"><h3>⏰ Опоздают ({len(late)})</h3>{ul(late)}</div>
+  <div class="card"><h3>✅ Будут ({len(present)})</h3>{ul(present)}</div>
+  <div class="card"><h3>❔ Не отметились ({len(unmarked)})</h3>{ul(unmarked, "Все отметились")}</div>
+  {sched_block}
+</div>
+</body>
+</html>"""
+
+
+async def handle_web_report(request: web.Request) -> web.Response:
+    expected = get_setting("report_key", "")
+    got = request.query.get("key", "")
+    if not expected or got != expected:
+        return web.Response(text="Доступ запрещён: неверный ключ (?key=...)", status=403)
+    day = request.query.get("day", local_today().isoformat())
+    return web.Response(text=render_report_html(day), content_type="text/html", charset="utf-8")
+
+
+async def start_web_server() -> None:
+    app = web.Application()
+    app.router.add_get("/", handle_web_report)
+    app.router.add_get("/report", handle_web_report)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", WEB_PORT)
+    await site.start()
+    logging.info("Web report server started on port %s", WEB_PORT)
 
 
 # --- Клавиатуры ---
@@ -367,7 +515,7 @@ def main_menu(user_id: int) -> ReplyKeyboardMarkup:
         [KeyboardButton(text="📅 Расписание"), KeyboardButton(text="🔔 Звонки")],
         [KeyboardButton(text="✋ Отметиться"), KeyboardButton(text="📊 Посещаемость")],
     ]
-    if is_admin(user_id):
+    if is_curator(user_id):
         rows.append(
             [
                 KeyboardButton(text="✏️ Выложить / изменить пары"),
@@ -386,7 +534,10 @@ def main_menu(user_id: int) -> ReplyKeyboardMarkup:
                 KeyboardButton(text="📣 Перекличка"),
             ]
         )
-        rows.append([KeyboardButton(text="⏰ Авторассылка")])
+        bottom = [KeyboardButton(text="⏰ Авторассылка")]
+        if is_super_admin(user_id):
+            bottom.append(KeyboardButton(text="🔑 Доступ куратору"))
+        rows.append(bottom)
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
 
@@ -431,6 +582,34 @@ def absent_reason_kb(day: str, uid: int) -> InlineKeyboardMarkup:
             ],
         ]
     )
+
+
+def curator_panel_kb() -> InlineKeyboardMarkup:
+    buttons = [
+        [
+            InlineKeyboardButton(
+                text="🎫 Создать одноразовый код", callback_data="cur:gen_code"
+            ),
+            InlineKeyboardButton(
+                text="🔗 Ссылка для MAX", callback_data="cur:link"
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text="🔄 Сменить ключ ссылки", callback_data="cur:rot_key"
+            )
+        ],
+    ]
+    for uid, name, _ in list_curators():
+        buttons.append(
+            [
+                InlineKeyboardButton(
+                    text=f"❌ Убрать куратора: {name or uid}",
+                    callback_data=f"cur:del:{uid}",
+                )
+            ]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
 def claim_name_kb() -> Optional[InlineKeyboardMarkup]:
@@ -526,7 +705,7 @@ async def cmd_start(message: Message, bot: Bot) -> None:
     uid = message.from_user.id if message.from_user else 0
     kb = main_menu(uid) if is_private else None
 
-    if is_private and message.from_user and not is_admin(uid):
+    if is_private and message.from_user and not is_curator(uid):
         linked = get_roster_by_tg(uid)
         if linked:
             update_tg_meta(message.from_user)
@@ -555,6 +734,31 @@ async def cmd_start(message: Message, bot: Bot) -> None:
         "• /pereklichka (или /перекличка) — отметиться, будешь ли сегодня\n"
         "• /kto (или /кто) — кто будет, а кого нет и почему",
         reply_markup=kb,
+    )
+
+
+@router.message(Command("curator"))
+async def cmd_curator_redeem(message: Message, bot: Bot) -> None:
+    if not message.from_user or not message.text:
+        return
+    parts = message.text.strip().split(maxsplit=1)
+    if len(parts) < 2:
+        await message.answer("Отправь команду вместе с кодом, например: `/curator 4829`", parse_mode="Markdown")
+        return
+    code = parts[1].strip()
+    saved = get_setting("curator_invite_code", "")
+    if not saved or code != saved:
+        await message.answer("❌ Код неверный или уже использован.")
+        return
+    set_setting("curator_invite_code", "")
+    add_curator(message.from_user.id, message.from_user.full_name)
+    await message.answer(
+        "✅ Права куратора выданы! Теперь у тебя открыты отчёты, перекличка и просмотр группы.",
+        reply_markup=main_menu(message.from_user.id),
+    )
+    await notify_admins(
+        bot,
+        f"🔑 Права куратора активированы: {message.from_user.full_name} (ID: {message.from_user.id})",
     )
 
 
@@ -682,7 +886,7 @@ async def on_reason_button(callback: CallbackQuery) -> None:
     if not callback.from_user or not callback.data:
         return
     _, day, uid_str, reason = callback.data.split(":", 3)
-    if callback.from_user.id != int(uid_str) and not is_admin(callback.from_user.id):
+    if callback.from_user.id != int(uid_str) and not is_curator(callback.from_user.id):
         await callback.answer("Это вопрос для другого студента", show_alert=True)
         return
     linked = get_roster_by_tg(int(uid_str))
@@ -729,10 +933,94 @@ async def save_custom_reason(message: Message, state: FSMContext) -> None:
 
 
 # --- Админ-функции ---
+@router.message(F.text == "🔑 Доступ куратору")
+async def admin_curator_menu(message: Message) -> None:
+    if not message.from_user or not is_super_admin(message.from_user.id):
+        await message.answer("Доступно только главному админу.")
+        return
+    await message.answer(
+        "Управление доступом куратора:\n"
+        "• «🎫 Одноразовый код» — для входа куратора в Telegram-бота\n"
+        "• «🔗 Ссылка для MAX» — страница живого отчёта (открывается прямо из MAX)",
+        reply_markup=curator_panel_kb(),
+    )
+
+
+@router.callback_query(F.data == "cur:gen_code")
+async def admin_gen_curator_code(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_super_admin(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    code = f"{secrets.randbelow(9000) + 1000}"
+    set_setting("curator_invite_code", code)
+    await callback.answer("Код создан")
+    if callback.message:
+        await callback.message.answer(
+            f"🎫 Одноразовый код для куратора:\n`/curator {code}`\n\n"
+            "Перешли эту строчку куратору в Telegram — после отправки боту она сразу получит права.",
+            parse_mode="Markdown",
+        )
+
+
+@router.callback_query(F.data == "cur:link")
+async def admin_show_report_link(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_super_admin(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    key = get_setting("report_key", "")
+    await callback.answer()
+    if callback.message:
+        if PUBLIC_URL:
+            url = f"{PUBLIC_URL}/report?key={key}"
+            await callback.message.answer(
+                f"🔗 Постоянная ссылка на отчёт для куратора (отправь ей в MAX):\n`{url}`",
+                parse_mode="Markdown",
+            )
+        else:
+            await callback.message.answer(
+                f"🔑 Секретный ключ отчёта: `{key}`\n\n"
+                f"Включи домен во вкладке **«Домен»** на BotHost и добавь в конце адреса:\n"
+                f"`/report?key={key}`\n\n"
+                "Эту ссылку можно один раз скинуть куратору в MAX — она будет открывать живой отчёт в реальном времени.",
+                parse_mode="Markdown",
+            )
+
+
+@router.callback_query(F.data == "cur:rot_key")
+async def admin_rotate_report_key(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_super_admin(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    new_key = secrets.token_urlsafe(8)
+    set_setting("report_key", new_key)
+    await callback.answer("Ключ обновлён")
+    if callback.message:
+        await callback.message.answer(
+            f"🔄 Новый секретный ключ отчёта: `{new_key}`\n"
+            f"Хвост ссылки: `/report?key={new_key}`",
+            parse_mode="Markdown",
+        )
+
+
+@router.callback_query(F.data.startswith("cur:del:"))
+async def admin_del_curator(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_super_admin(callback.from_user.id) or not callback.data:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    uid = int(callback.data.split(":", 2)[2])
+    remove_curator(uid)
+    await callback.answer("Куратор удалён")
+    if callback.message:
+        try:
+            await callback.message.edit_reply_markup(reply_markup=curator_panel_kb())
+        except Exception:
+            pass
+
+
 @router.message(F.text == "👀 Кто в боте")
 async def admin_who_in_bot(message: Message) -> None:
-    if not message.from_user or not is_admin(message.from_user.id):
-        await message.answer("Эта кнопка доступна только старосте/админам.")
+    if not message.from_user or not is_curator(message.from_user.id):
+        await message.answer("Эта кнопка доступна только старосте/куратору.")
         return
     rows = get_roster_detailed()
     if not rows:
@@ -766,8 +1054,8 @@ async def admin_who_in_bot(message: Message) -> None:
 
 @router.message(F.text.in_({"✏️ Выложить / изменить пары", "✏️ Выложить пары"}))
 async def admin_start_schedule(message: Message, state: FSMContext) -> None:
-    if not message.from_user or not is_admin(message.from_user.id):
-        await message.answer("Эта кнопка доступна только старосте/админам.")
+    if not message.from_user or not is_curator(message.from_user.id):
+        await message.answer("Эта кнопка доступна только старосте/куратору.")
         return
     await state.clear()
     await message.answer(
@@ -778,7 +1066,7 @@ async def admin_start_schedule(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(F.data.startswith("setday:"))
 async def admin_choose_day(callback: CallbackQuery, state: FSMContext) -> None:
-    if not callback.from_user or not is_admin(callback.from_user.id):
+    if not callback.from_user or not is_curator(callback.from_user.id):
         await callback.answer("Нет доступа", show_alert=True)
         return
     day = callback.data.split(":", 1)[1]
@@ -820,8 +1108,8 @@ async def admin_save_schedule(message: Message, state: FSMContext, bot: Bot) -> 
 
 @router.message(F.text == "⚙️ Изменить звонки")
 async def admin_start_bells(message: Message, state: FSMContext) -> None:
-    if not message.from_user or not is_admin(message.from_user.id):
-        await message.answer("Эта кнопка доступна только старосте/админам.")
+    if not message.from_user or not is_curator(message.from_user.id):
+        await message.answer("Эта кнопка доступна только старосте/куратору.")
         return
     await state.set_state(AdminStates.waiting_bells_text)
     await message.answer(
@@ -842,8 +1130,8 @@ async def admin_save_bells(message: Message, state: FSMContext) -> None:
 
 @router.message(F.text == "👥 Список группы")
 async def admin_start_roster(message: Message) -> None:
-    if not message.from_user or not is_admin(message.from_user.id):
-        await message.answer("Эта кнопка доступна только старосте/админам.")
+    if not message.from_user or not is_curator(message.from_user.id):
+        await message.answer("Эта кнопка доступна только старосте/куратору.")
         return
     roster = get_roster()
     info = (
@@ -855,7 +1143,7 @@ async def admin_start_roster(message: Message) -> None:
 
 @router.callback_query(F.data == "roster:add")
 async def admin_roster_add_prompt(callback: CallbackQuery, state: FSMContext) -> None:
-    if not callback.from_user or not is_admin(callback.from_user.id):
+    if not callback.from_user or not is_curator(callback.from_user.id):
         await callback.answer("Нет доступа", show_alert=True)
         return
     await state.set_state(AdminStates.waiting_roster_text)
@@ -868,7 +1156,7 @@ async def admin_roster_add_prompt(callback: CallbackQuery, state: FSMContext) ->
 
 @router.callback_query(F.data == "roster:clear")
 async def admin_roster_clear(callback: CallbackQuery) -> None:
-    if not callback.from_user or not is_admin(callback.from_user.id):
+    if not callback.from_user or not is_curator(callback.from_user.id):
         await callback.answer("Нет доступа", show_alert=True)
         return
     clear_roster()
@@ -885,7 +1173,7 @@ async def admin_roster_clear(callback: CallbackQuery) -> None:
 
 @router.callback_query(F.data.startswith("roster:del:"))
 async def admin_roster_delete_one(callback: CallbackQuery) -> None:
-    if not callback.from_user or not is_admin(callback.from_user.id) or not callback.data:
+    if not callback.from_user or not is_curator(callback.from_user.id) or not callback.data:
         await callback.answer("Нет доступа", show_alert=True)
         return
     rid = int(callback.data.split(":", 2)[2])
@@ -912,8 +1200,8 @@ async def admin_save_roster(message: Message, state: FSMContext) -> None:
 
 @router.message(F.text == "📝 Отметить группу")
 async def admin_mark_group(message: Message) -> None:
-    if not message.from_user or not is_admin(message.from_user.id):
-        await message.answer("Эта кнопка доступна только старосте/админам.")
+    if not message.from_user or not is_curator(message.from_user.id):
+        await message.answer("Эта кнопка доступна только старосте/куратору.")
         return
     roster = get_roster()
     if not roster:
@@ -930,7 +1218,7 @@ async def admin_mark_group(message: Message) -> None:
 
 @router.callback_query(F.data.startswith("mark:"))
 async def admin_toggle_student(callback: CallbackQuery) -> None:
-    if not callback.from_user or not is_admin(callback.from_user.id) or not callback.data:
+    if not callback.from_user or not is_curator(callback.from_user.id) or not callback.data:
         await callback.answer("Нет доступа", show_alert=True)
         return
     _, day, rid_str = callback.data.split(":", 2)
@@ -951,7 +1239,6 @@ async def admin_toggle_student(callback: CallbackQuery) -> None:
 
 
 async def broadcast_rollcall(bot: Bot, day: str, include_schedule: bool = False) -> tuple[int, int]:
-    """Рассылает перекличку в личку всем, кто нажал /start, и в GROUP_CHAT_ID (если задан)."""
     sched = get_schedule(day) if include_schedule else None
     if include_schedule:
         text = (
@@ -992,8 +1279,8 @@ async def broadcast_rollcall(bot: Bot, day: str, include_schedule: bool = False)
 
 @router.message(F.text == "📣 Перекличка")
 async def admin_launch_rollcall(message: Message, bot: Bot) -> None:
-    if not message.from_user or not is_admin(message.from_user.id):
-        await message.answer("Эта кнопка доступна только старосте/админам.")
+    if not message.from_user or not is_curator(message.from_user.id):
+        await message.answer("Эта кнопка доступна только старосте/куратору.")
         return
     day = local_today().isoformat()
     sent_dm, failed_dm = await broadcast_rollcall(bot, day, include_schedule=False)
@@ -1006,8 +1293,8 @@ async def admin_launch_rollcall(message: Message, bot: Bot) -> None:
 
 @router.message(F.text == "⏰ Авторассылка")
 async def admin_autopost_menu(message: Message, state: FSMContext) -> None:
-    if not message.from_user or not is_admin(message.from_user.id):
-        await message.answer("Эта кнопка доступна только старосте/админам.")
+    if not message.from_user or not is_curator(message.from_user.id):
+        await message.answer("Эта кнопка доступна только старосте/куратору.")
         return
     cur_time = get_setting("autopost_time", "07:30")
     await state.set_state(AdminStates.waiting_autopost_time)
@@ -1068,6 +1355,11 @@ async def main() -> None:
             "Укажи токен бота в переменной окружения BOT_TOKEN или в файле main.py"
         )
     init_db()
+    try:
+        await start_web_server()
+    except Exception as e:
+        logging.warning("Web report server failed to start: %s", e)
+
     bot = Bot(token=BOT_TOKEN)
     dp = Dispatcher()
     dp.include_router(router)
